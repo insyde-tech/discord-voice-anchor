@@ -6,6 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- YouTube cookie injection for VPS/datacenter hosting — set `YOUTUBE_COOKIES` (raw header, Netscape cookies.txt, or JSON array) or `YOUTUBE_COOKIES_FILE` to bypass YouTube bot verification. Supports `YOUTUBE_COOKIES_1..N` split parts for hosts with env value caps.
+- Safe interaction replies — `safeReply`/`safeEditReply` wrappers catch `DiscordAPIError[10062]` (Unknown interaction) when the interaction token expires before a slow lookup finishes, logging a warning instead of crashing.
+
+### Fixed
+- Cookie source no longer auto-loads from `scripts/.env.youtube` — cookies are read only from `YOUTUBE_COOKIES`, `YOUTUBE_COOKIES_1..N`, or `YOUTUBE_COOKIES_FILE` environment variables.
+
 ## [1.1.0] - 2026-12-14
 
 ### Fixed

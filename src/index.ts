@@ -10,7 +10,7 @@ import {
     getVoiceConnection,
     joinVoiceChannel,
 } from '@discordjs/voice';
-import { Quality, Ytdl } from '@distube/ytdl-core';
+import { Quality, Ytdl, YtdlError, YtdlErrorCode } from '@distube/ytdl-core';
 import {
     ActivityType,
     ChannelType,
@@ -21,9 +21,12 @@ import {
     REST,
     Routes,
     SlashCommandBuilder,
+    DiscordAPIError,
+    ChatInputCommandInteraction,
 } from 'discord.js';
 import 'dotenv/config';
 import play from 'play-dl';
+import { COOKIE_DEBUG_PREFIX, resolveYoutubeCookie } from './youtube-cookies';
 
 const token = process.env.DISCORD_TOKEN;
 const clientId = process.env.CLIENT_ID;
@@ -32,6 +35,18 @@ const guildId = process.env.GUILD_ID;
 if (!token || !clientId) {
     console.error('Error: DISCORD_TOKEN and CLIENT_ID must be set in your .env file.');
     process.exit(1);
+}
+
+const youtubeCookieHeader = resolveYoutubeCookie();
+if (youtubeCookieHeader) {
+    const appliedCount = youtubeCookieHeader.split('; ').length;
+    console.log(
+        `${COOKIE_DEBUG_PREFIX} setting ${appliedCount} cookies on the YouTube client — all getInfo/download/search requests will use them`,
+    );
+} else {
+    console.log(
+        `${COOKIE_DEBUG_PREFIX} starting the YouTube client without cookies (anonymous requests)`,
+    );
 }
 
 const commands = [
@@ -60,6 +75,12 @@ const commands = [
     new SlashCommandBuilder().setName('previous').setDescription('Replay the previous track.'),
     new SlashCommandBuilder().setName('queue').setDescription('Show the current queue.'),
     new SlashCommandBuilder().setName('help').setDescription('Show available commands.'),
+    new SlashCommandBuilder()
+        .setName('clear-queue')
+        .setDescription('Clear the entire queue and stop current playback'),
+    new SlashCommandBuilder()
+        .setName('play-lofi')
+        .setDescription('Play lofi music from lofi girl on YouTube'),
 ].map((command) => command.toJSON());
 
 const client = new Client({
@@ -342,7 +363,7 @@ function classifyLink(link: string): LinkKind | null {
     return null;
 }
 
-const ytdlClient = new Ytdl();
+const ytdlClient = new Ytdl({ cookie: youtubeCookieHeader });
 
 async function searchYouTube(query: string): Promise<string | null> {
     const results = await ytdlClient.search(query, { limit: 1 });
@@ -368,12 +389,66 @@ function cleanYouTubeTitle(title: string): string {
 }
 
 async function getYouTubeAudioStream(url: string) {
-    const info = await ytdlClient.getInfo(url);
-    const stream = ytdlClient.download(info, {
-        quality: Quality.HighestAudio,
-        filter: { hasAudio: true, hasVideo: false },
-    });
-    return { stream, title: cleanYouTubeTitle(info.videoDetails.title) };
+    try {
+        const info = await ytdlClient.getInfo(url);
+        const stream = ytdlClient.download(info, {
+            quality: Quality.HighestAudio,
+            filter: { hasAudio: true, hasVideo: false },
+        });
+        return { stream, title: cleanYouTubeTitle(info.videoDetails.title) };
+    } catch (error) {
+        if (YtdlError.is(error)) {
+            if (
+                error.code === YtdlErrorCode.AUTH_FAILED ||
+                error.code === YtdlErrorCode.BOT_CHECK
+            ) {
+                throw new Error(
+                    `YouTube cookies are expired or invalid (${error.code}). ` +
+                        'Refresh your YOUTUBE_COOKIES or YOUTUBE_COOKIES_FILE and restart the bot.',
+                );
+            }
+        }
+        throw error;
+    }
+}
+
+// Wraps safeReply(interaction, ) so an expired interaction (DiscordAPIError 10062:
+// "Unknown interaction") does not crash the bot. This happens when the
+// interaction token expires before a slow lookup (e.g. YouTube extraction)
+// finishes — common on VPS/datacenter IPs.
+async function safeReply(
+    interaction: ChatInputCommandInteraction,
+    options: Parameters<ChatInputCommandInteraction['reply']>[0],
+): Promise<void> {
+    try {
+        await interaction.reply(options);
+    } catch (error) {
+        if (error instanceof DiscordAPIError && error.code === 10062) {
+            console.warn(
+                `Interaction ${interaction.id} expired before reply could be sent — user may have taken too long or the interaction was already acknowledged.`,
+            );
+            return;
+        }
+        throw error;
+    }
+}
+
+// Wraps interaction.editReply() with the same Unknown-interaction protection.
+async function safeEditReply(
+    interaction: ChatInputCommandInteraction,
+    options: Parameters<ChatInputCommandInteraction['editReply']>[0],
+): Promise<void> {
+    try {
+        await interaction.editReply(options);
+    } catch (error) {
+        if (error instanceof DiscordAPIError && error.code === 10062) {
+            console.warn(
+                `Interaction ${interaction.id} expired before editReply could be sent — user may have taken too long or the interaction was already acknowledged.`,
+            );
+            return;
+        }
+        throw error;
+    }
 }
 
 async function playUrl(guildId: string, entry: QueueEntry): Promise<void> {
@@ -540,7 +615,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
     if (!interaction.isChatInputCommand()) return;
 
     if (!interaction.guild) {
-        await interaction.reply({
+        await safeReply(interaction, {
             content: 'This command can only be used inside a server.',
         });
         return;
@@ -553,7 +628,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
             channel.type !== ChannelType.GuildVoice &&
             channel.type !== ChannelType.GuildStageVoice
         ) {
-            await interaction.reply({
+            await safeReply(interaction, {
                 content: 'Please select a voice channel or stage channel.',
             });
             return;
@@ -567,7 +642,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
             : false;
 
         if (!hasPermission) {
-            await interaction.editReply({
+            await safeEditReply(interaction, {
                 content: 'I do not have permission to connect to that voice channel.',
             });
             return;
@@ -591,7 +666,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const connection = getVoiceConnection(interaction.guild.id);
 
         if (!connection) {
-            await interaction.editReply({
+            await safeEditReply(interaction, {
                 content: 'I do not have permission to connect to that voice channel.',
             });
             return;
@@ -599,11 +674,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
         try {
             await entersState(connection, VoiceConnectionStatus.Ready, 10_000);
-            await interaction.editReply(
+            await safeEditReply(
+                interaction,
                 `Connected to <#${channel.id}>. I'm connected and waiting for your orders, overlord.`,
             );
         } catch {
-            await interaction.editReply({
+            await safeEditReply(interaction, {
                 content: 'I do not have permission to connect to that voice channel.',
             });
             connection.destroy();
@@ -615,7 +691,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const connection = getVoiceConnection(interaction.guild.id);
 
         if (!connection) {
-            await interaction.reply({
+            await safeReply(interaction, {
                 content: 'I am not connected to any voice channel right now.',
             });
             return;
@@ -623,7 +699,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
         connection.destroy();
         guildStates.delete(interaction.guild.id);
-        await interaction.reply('Disconnected from the voice channel.');
+        await safeReply(interaction, 'Disconnected from the voice channel.');
         return;
     }
 
@@ -635,7 +711,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const connection = getVoiceConnection(interaction.guild.id);
 
         if (!connection) {
-            await interaction.editReply({
+            await safeEditReply(interaction, {
                 content: 'I am not connected to any voice channel right now. Use /connect first.',
             });
             return;
@@ -644,7 +720,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         try {
             const kind = classifyLink(link);
             if (!kind) {
-                await interaction.editReply({
+                await safeEditReply(interaction, {
                     content: 'Please provide a valid YouTube, Spotify, or SoundCloud link.',
                 });
                 return;
@@ -684,7 +760,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
                 }
 
                 if (!youtubeEntries.length) {
-                    await interaction.editReply({
+                    await safeEditReply(interaction, {
                         content:
                             'Could not read that YouTube playlist. Please check the link and try again.',
                     });
@@ -695,7 +771,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
                 // the track metadata and stream the matching YouTube video.
                 const resolved = await resolveSpotifyQuery(link);
                 if (!resolved) {
-                    await interaction.editReply({
+                    await safeEditReply(interaction, {
                         content:
                             'Could not read that Spotify track. Please check the link and try again.',
                     });
@@ -704,7 +780,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
                 const foundUrl = await searchYouTube(resolved.query);
                 if (!foundUrl) {
-                    await interaction.editReply({
+                    await safeEditReply(interaction, {
                         content: 'Could not find a playable version of that Spotify track.',
                     });
                     return;
@@ -714,7 +790,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
             } else if (kind === 'sp_playlist' || kind === 'sp_album') {
                 const trackIds = await resolveSpotifyPlaylistTrackIds(link);
                 if (!trackIds.length) {
-                    await interaction.editReply({
+                    await safeEditReply(interaction, {
                         content:
                             'Could not read that Spotify playlist. Please check the link and try again.',
                     });
@@ -724,7 +800,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
                 // Resolve and play the first track immediately so playback starts without delay.
                 const firstEntry = await resolveSpotifyTrackEntry(trackIds[0]);
                 if (!firstEntry) {
-                    await interaction.editReply({
+                    await safeEditReply(interaction, {
                         content:
                             'Could not read that Spotify playlist. Please check the link and try again.',
                     });
@@ -755,7 +831,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
             } else if (kind === 'so_track') {
                 const query = await resolveSoundCloudQuery(link);
                 if (!query) {
-                    await interaction.editReply({
+                    await safeEditReply(interaction, {
                         content:
                             'Could not read that SoundCloud track. Please check the link and try again.',
                     });
@@ -764,7 +840,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
                 const foundUrl = await searchYouTube(query);
                 if (!foundUrl) {
-                    await interaction.editReply({
+                    await safeEditReply(interaction, {
                         content: 'Could not find a playable version of that SoundCloud track.',
                     });
                     return;
@@ -774,7 +850,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
             } else if (kind === 'so_playlist') {
                 const query = await resolveSoundCloudPlaylistFirstQuery(link);
                 if (!query) {
-                    await interaction.editReply({
+                    await safeEditReply(interaction, {
                         content:
                             'Could not read that SoundCloud playlist. Please check the link and try again.',
                     });
@@ -783,7 +859,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
                 const foundUrl = await searchYouTube(query);
                 if (!foundUrl) {
-                    await interaction.editReply({
+                    await safeEditReply(interaction, {
                         content: 'Could not find a playable version of that SoundCloud track.',
                     });
                     return;
@@ -791,7 +867,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
                 youtubeEntries.push({ url: foundUrl, title: query });
             } else {
-                await interaction.editReply({
+                await safeEditReply(interaction, {
                     content: 'Please provide a valid YouTube, Spotify, or SoundCloud link.',
                 });
                 return;
@@ -804,21 +880,26 @@ client.on(Events.InteractionCreate, async (interaction) => {
             if (state.player.state.status === AudioPlayerStatus.Idle) {
                 const nextEntry = state.queue.shift();
                 if (!nextEntry) {
-                    await interaction.editReply({
+                    await safeEditReply(interaction, {
                         content: 'Failed to play that link. Please check the link and try again.',
                     });
                     return;
                 }
 
                 await playUrl(interaction.guild.id, nextEntry);
-                await interaction.editReply(`Now playing: ${nextEntry.title || nextEntry.url}`);
+                await safeEditReply(
+                    interaction,
+                    `Now playing: ${nextEntry.title || nextEntry.url}`,
+                );
             } else {
                 if (kind === 'sp_playlist' || kind === 'sp_album') {
-                    await interaction.editReply(
+                    await safeEditReply(
+                        interaction,
                         `Now playing first track from playlist, remaining tracks are being added in the background: ${link}`,
                     );
                 } else {
-                    await interaction.editReply(
+                    await safeEditReply(
+                        interaction,
                         `Queued ${youtubeEntries.length} track(s): ${link}`,
                     );
                 }
@@ -828,7 +909,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
                 `Failed to play audio for guild ${interaction.guild.id} link ${link}:`,
                 error,
             );
-            await interaction.editReply({
+            await safeEditReply(interaction, {
                 content: 'Failed to play that link. Please check the link and try again.',
             });
         }
@@ -838,31 +919,31 @@ client.on(Events.InteractionCreate, async (interaction) => {
     if (interaction.commandName === 'pause') {
         const state = guildStates.get(interaction.guild.id);
         if (!state || state.player.state.status !== AudioPlayerStatus.Playing) {
-            await interaction.reply({ content: 'Nothing is playing right now.' });
+            await safeReply(interaction, { content: 'Nothing is playing right now.' });
             return;
         }
 
         state.player.pause();
-        await interaction.reply('Paused.');
+        await safeReply(interaction, 'Paused.');
         return;
     }
 
     if (interaction.commandName === 'resume') {
         const state = guildStates.get(interaction.guild.id);
         if (!state || state.player.state.status !== AudioPlayerStatus.Paused) {
-            await interaction.reply({ content: 'Nothing is paused right now.' });
+            await safeReply(interaction, { content: 'Nothing is paused right now.' });
             return;
         }
 
         state.player.unpause();
-        await interaction.reply('Resumed.');
+        await safeReply(interaction, 'Resumed.');
         return;
     }
 
     if (interaction.commandName === 'next') {
         const state = guildStates.get(interaction.guild.id);
         if (!state || !state.queue.length) {
-            await interaction.reply({ content: 'No next track in the queue.' });
+            await safeReply(interaction, { content: 'No next track in the queue.' });
             return;
         }
 
@@ -870,7 +951,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
         const nextEntry = state.queue.shift();
         if (!nextEntry) {
-            await interaction.reply({ content: 'No next track in the queue.' });
+            await safeReply(interaction, { content: 'No next track in the queue.' });
             return;
         }
 
@@ -880,27 +961,27 @@ client.on(Events.InteractionCreate, async (interaction) => {
             await playUrl(interaction.guild.id, nextEntry);
         } catch (error) {
             console.error(`Failed to play next track for guild ${interaction.guild.id}:`, error);
-            await interaction.reply({ content: 'Failed to play the next track.' });
+            await safeReply(interaction, { content: 'Failed to play the next track.' });
             return;
         }
 
         if (previousCurrent) {
             state.history.push(previousCurrent);
         }
-        await interaction.reply(`Now playing: ${nextEntry.title || nextEntry.url}`);
+        await safeReply(interaction, `Now playing: ${nextEntry.title || nextEntry.url}`);
         return;
     }
 
     if (interaction.commandName === 'previous') {
         const state = guildStates.get(interaction.guild.id);
         if (!state || !state.history.length) {
-            await interaction.reply({ content: 'No previous track to replay.' });
+            await safeReply(interaction, { content: 'No previous track to replay.' });
             return;
         }
 
         const previousEntry = state.history[state.history.length - 1];
         if (!previousEntry) {
-            await interaction.reply({ content: 'No previous track to replay.' });
+            await safeReply(interaction, { content: 'No previous track to replay.' });
             return;
         }
 
@@ -912,7 +993,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
                 `Failed to replay previous track for guild ${interaction.guild.id}:`,
                 error,
             );
-            await interaction.reply({ content: 'Failed to replay the previous track.' });
+            await safeReply(interaction, { content: 'Failed to replay the previous track.' });
             return;
         }
 
@@ -920,14 +1001,14 @@ client.on(Events.InteractionCreate, async (interaction) => {
         if (currentEntry) {
             state.queue.unshift(currentEntry);
         }
-        await interaction.reply(`Now playing: ${previousEntry.title || previousEntry.url}`);
+        await safeReply(interaction, `Now playing: ${previousEntry.title || previousEntry.url}`);
         return;
     }
 
     if (interaction.commandName === 'queue') {
         const state = guildStates.get(interaction.guild.id);
         if (!state || (!state.current && !state.queue.length)) {
-            await interaction.reply({ content: 'Nothing is playing and the queue is empty.' });
+            await safeReply(interaction, { content: 'Nothing is playing and the queue is empty.' });
             return;
         }
 
@@ -944,12 +1025,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
             }
         }
 
-        await interaction.reply({ content: lines.join('\n') });
+        await safeReply(interaction, { content: lines.join('\n') });
         return;
     }
 
     if (interaction.commandName === 'help') {
-        await interaction.reply({
+        await safeReply(interaction, {
             content: [
                 'Commands:',
                 '/connect <channel> - Join a voice channel and stay connected.',
@@ -962,8 +1043,75 @@ client.on(Events.InteractionCreate, async (interaction) => {
                 '/previous - Replay the previous track.',
                 '/queue - Show the current queue.',
                 '/help - Show this help.',
+                '/clear-queue - Clear the entire queue and stop current playback',
+                '/play-lofi - Play lofi music from lofi girl on YouTube',
             ].join('\n'),
         });
+        return;
+    }
+
+    if (interaction.commandName === 'clear-queue') {
+        const state = guildStates.get(interaction.guild.id);
+        if (!state) {
+            await safeReply(interaction, { content: 'No queue found for this server.' });
+            return;
+        }
+
+        state.queue = [];
+        state.player.stop();
+        await safeReply(interaction, 'Queue cleared and playback stopped.');
+        return;
+    }
+
+    if (interaction.commandName === 'play-lofi') {
+        const link = 'https://www.youtube.com/watch?v=rFZHOHl-L8A';
+
+        await interaction.deferReply();
+
+        const connection = getVoiceConnection(interaction.guild.id);
+        if (!connection) {
+            await safeEditReply(interaction, {
+                content: 'I am not connected to any voice channel right now. Use /connect first.',
+            });
+            return;
+        }
+
+        try {
+            const youtubeEntries: QueueEntry[] = [];
+
+            const info = await ytdlClient.getInfo(link);
+            youtubeEntries.push({
+                url: link,
+                title: cleanYouTubeTitle(info.videoDetails.title),
+            });
+
+            const state = getOrCreateGuildState(interaction.guild.id);
+            state.textChannelId = interaction.channel!.id;
+            state.queue.push(...youtubeEntries);
+
+            if (state.player.state.status === AudioPlayerStatus.Idle) {
+                const nextEntry = state.queue.shift();
+                if (!nextEntry) {
+                    await safeEditReply(interaction, {
+                        content: 'Failed to play that link. Please check the link and try again.',
+                    });
+                    return;
+                }
+
+                await playUrl(interaction.guild.id, nextEntry);
+                await safeEditReply(
+                    interaction,
+                    `Now playing: ${nextEntry.title || nextEntry.url}`,
+                );
+            } else {
+                await safeEditReply(interaction, `Queued lofi track: ${link}`);
+            }
+        } catch (error) {
+            console.error(`Failed to play lofi audio for guild ${interaction.guild.id}:`, error);
+            await safeEditReply(interaction, {
+                content: 'Failed to play that link. Please check the link and try again.',
+            });
+        }
         return;
     }
 });
